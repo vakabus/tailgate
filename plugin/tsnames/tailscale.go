@@ -3,6 +3,9 @@ package tailscale
 import (
 	"context"
 	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,8 +15,8 @@ import (
 	ts "github.com/coredns/coredns/plugin/tailscale"
 
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/netmap"
 )
 
 type Tailscale struct {
@@ -30,52 +33,146 @@ type ipnBusWatcher interface {
 	Close() error
 }
 
+// peerLookup fetches a peer's full node from tailscaled by node ID.
+type peerLookup func(ctx context.Context, id tailcfg.NodeID) (*tailcfg.Node, error)
+
+// tailnetView is the set of nodes stitched together from the initial status
+// and subsequent peer/self change notifications on one IPN bus session.
+type tailnetView struct {
+	self  *tailcfg.Node
+	peers map[tailcfg.NodeID]*tailcfg.Node
+}
+
 // Name implements the Handler interface.
 func (t *Tailscale) Name() string { return "tailscale" }
 
 // start connects the Tailscale plugin to a tailscale daemon and populates DNS entries for nodes in the tailnet.
 // DNS entries are automatically kept up to date with any node changes.
-//
-// If t.authkey is non-empty, this function uses that key to connect to the Tailnet using a tsnet server
-// instead of connecting to the local tailscaled instance.
 func (t *Tailscale) start() error {
 	if ts.GetGlobalTailscale() == nil {
 		return fmt.Errorf("tailscale not initialized, can't use 'tsnames' plugin")
 	}
 
-	watcher, err := t.openIPNBus(context.Background())
+	ctx := context.Background()
+	watcher, err := t.openIPNBus(ctx)
 	if err != nil {
 		return fmt.Errorf("connect to Tailscale event bus: %w", err)
 	}
 
 	// Do not let CoreDNS begin serving (and potentially cache public DNS
-	// answers for tailnet names) until the initial netmap is installed.
-	if err := t.waitForInitialNetMap(watcher); err != nil {
+	// answers for tailnet names) until the initial node set is installed.
+	view, err := t.waitForInitialStatus(ctx, watcher, ts.GetGlobalTailscale().Client.PeerByID)
+	if err != nil {
 		watcher.Close()
 		return err
 	}
 
-	go t.watchIPNBus(watcher)
+	go t.watchIPNBus(watcher, view)
 	return nil
 }
 
 func (t *Tailscale) openIPNBus(ctx context.Context) (ipnBusWatcher, error) {
-	return ts.GetGlobalTailscale().Client.WatchIPNBus(ctx, ipn.NotifyInitialNetMap)
+	return ts.GetGlobalTailscale().Client.WatchIPNBus(ctx, ipn.NotifyInitialStatus|ipn.NotifyPeerChanges)
 }
 
-func (t *Tailscale) waitForInitialNetMap(watcher ipnBusWatcher) error {
+// waitForInitialStatus reads the IPN bus until the initial status arrives,
+// seeds the node view from it and installs the resulting DNS entries.
+func (t *Tailscale) waitForInitialStatus(ctx context.Context, watcher ipnBusWatcher, lookup peerLookup) (*tailnetView, error) {
 	for {
 		n, err := watcher.Next()
 		if err != nil {
-			return fmt.Errorf("read initial Tailscale netmap: %w", err)
+			return nil, fmt.Errorf("read initial Tailscale status: %w", err)
 		}
-		if n.NetMap == nil {
+		if n.InitialStatus == nil {
 			continue
 		}
 
-		t.processNetMap(n.NetMap)
+		view := seedView(ctx, n.InitialStatus, lookup)
+		// Changes carried alongside the initial status are newer than it.
+		view.apply(n)
+		t.processNodes(view.nodes())
+		return view, nil
+	}
+}
+
+// seedView builds a node view from an initial status. The status only carries
+// a summary of each peer, so the full nodes (needed e.g. to detect Mullvad exit
+// nodes) are fetched individually.
+func seedView(ctx context.Context, st *ipnstate.Status, lookup peerLookup) *tailnetView {
+	view := &tailnetView{
+		self:  selfNodeFromStatus(st),
+		peers: make(map[tailcfg.NodeID]*tailcfg.Node, len(st.Peer)),
+	}
+	for _, ps := range st.Peer {
+		node, err := lookup(ctx, ps.NodeID)
+		if err != nil {
+			// The peer may have been removed since the status was taken; a
+			// later notification re-adds it if it still exists.
+			log.Warningf("unable to fetch Tailscale peer %s (%d): %v", ps.DNSName, ps.NodeID, err)
+			continue
+		}
+		view.peers[node.ID] = node
+	}
+	return view
+}
+
+// selfNodeFromStatus converts the status' self entry into a node carrying the
+// fields used to build DNS entries.
+func selfNodeFromStatus(st *ipnstate.Status) *tailcfg.Node {
+	if st.Self == nil {
 		return nil
 	}
+
+	self := &tailcfg.Node{
+		ID:   st.Self.NodeID,
+		Key:  st.Self.PublicKey,
+		Name: st.Self.DNSName,
+	}
+	for _, addr := range st.Self.TailscaleIPs {
+		self.Addresses = append(self.Addresses, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	if st.Self.Tags != nil {
+		self.Tags = st.Self.Tags.AsSlice()
+	}
+
+	var magicDNSSuffix string
+	if st.CurrentTailnet != nil {
+		magicDNSSuffix = st.CurrentTailnet.MagicDNSSuffix
+	}
+	self.InitDisplayNames(magicDNSSuffix)
+	return self
+}
+
+// apply folds the self and peer changes of n into v and reports whether
+// anything changed.
+func (v *tailnetView) apply(n ipn.Notify) bool {
+	changed := false
+	if n.SelfChange != nil {
+		v.self = n.SelfChange
+		changed = true
+	}
+	for _, node := range n.PeersChanged {
+		v.peers[node.ID] = node
+		changed = true
+	}
+	for _, id := range n.PeersRemoved {
+		delete(v.peers, id)
+		changed = true
+	}
+	return changed
+}
+
+// nodes returns self followed by the peers in node ID order, keeping CNAME
+// target order stable across updates.
+func (v *tailnetView) nodes() []tailcfg.NodeView {
+	nodes := make([]tailcfg.NodeView, 0, 1+len(v.peers))
+	if v.self != nil {
+		nodes = append(nodes, v.self.View())
+	}
+	for _, id := range slices.Sorted(maps.Keys(v.peers)) {
+		nodes = append(nodes, v.peers[id].View())
+	}
+	return nodes
 }
 
 // busBackoffMin/busBackoffMax bound the reconnect backoff for the IPN bus
@@ -99,19 +196,29 @@ func nextBusBackoff(cur time.Duration) time.Duration {
 	return next
 }
 
-// watchIPNBus watches the Tailscale IPN Bus and updates DNS entries for any netmap update.
+// watchIPNBus watches the Tailscale IPN Bus and updates DNS entries for any node change.
 // This function does not return. If it is unable to read from the IPN Bus, it will continue to retry.
-func (t *Tailscale) watchIPNBus(watcher ipnBusWatcher) {
+func (t *Tailscale) watchIPNBus(watcher ipnBusWatcher, view *tailnetView) {
+	ctx := context.Background()
 	backoff := busBackoffMin
 	for {
 		if watcher == nil {
 			var err error
-			watcher, err = t.openIPNBus(context.Background())
+			watcher, err = t.openIPNBus(ctx)
+			if err == nil {
+				// Each session starts from a fresh status, so changes missed
+				// while disconnected are picked up here.
+				view, err = t.waitForInitialStatus(ctx, watcher, ts.GetGlobalTailscale().Client.PeerByID)
+				if err != nil {
+					watcher.Close()
+				}
+			}
 			if err != nil {
 				log.Warningf("unable to connect to Tailscale event bus: %v; retrying in %s", err, backoff)
 				busReconnectsTotal.WithLabelValues(t.zone).Inc()
 				time.Sleep(backoff)
 				backoff = nextBusBackoff(backoff)
+				watcher = nil
 				continue
 			}
 		}
@@ -129,7 +236,9 @@ func (t *Tailscale) watchIPNBus(watcher ipnBusWatcher) {
 				watcher.Close()
 				break
 			}
-			t.processNetMap(n.NetMap)
+			if view.apply(n) {
+				t.processNodes(view.nodes())
+			}
 		}
 
 		// A watcher that stayed up comfortably longer than the cap is healthy,
@@ -145,16 +254,7 @@ func (t *Tailscale) watchIPNBus(watcher ipnBusWatcher) {
 	}
 }
 
-func (t *Tailscale) processNetMap(nm *netmap.NetworkMap) {
-	if nm == nil {
-		return
-	}
-
-	log.Debugf("Self tags: %+v", nm.SelfNode.Tags().AsSlice())
-	nodes := make([]tailcfg.NodeView, 0, 1+len(nm.Peers))
-	nodes = append(nodes, nm.SelfNode)
-	nodes = append(nodes, nm.Peers...)
-
+func (t *Tailscale) processNodes(nodes []tailcfg.NodeView) {
 	entries := map[string]map[string][]string{}
 	for _, node := range nodes {
 		if node.IsWireGuardOnly() {

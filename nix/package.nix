@@ -7,7 +7,7 @@ buildGoModule {
   src = lib.cleanSource ../.;
   subPackages = [ "." ];
 
-  vendorHash = "sha256-mqGrAYw84sse/IEQljngkdr4WcbGom5kl/yRikhKUMQ=";
+  vendorHash = "sha256-/3W/3jZKKJgCpF7vsPv+eavFpU2ZmAvD7JNfeeCh+uQ=";
 
   # Run the tests for our custom plugins as part of the build. Upstream CoreDNS
   # components are assumed tested upstream, so we only check our additions.
